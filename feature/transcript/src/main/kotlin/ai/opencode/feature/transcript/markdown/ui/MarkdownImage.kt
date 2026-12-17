@@ -106,6 +106,7 @@ fun MarkdownImage(
     // Bumped by Try Again, to load once more.
     var attempt by remember { mutableIntStateOf(0) }
     var image by remember(cacheKey) { mutableStateOf<ImageBitmap?>(null) }
+    var animatedSource by remember(cacheKey) { mutableStateOf<Any?>(null) }
     var failed by remember(cacheKey) { mutableStateOf(false) }
     var allowsOutside by remember(cacheKey) { mutableStateOf(false) }
     val outside = remember(cacheKey, allowsOutside, fallbackFile) {
@@ -135,12 +136,16 @@ fun MarkdownImage(
             return@LaunchedEffect
         }
         if (failed) applyState(null, nextFailed = false, hadImage = hadImage)
+        var loadedAnimated: Any? = null
         val loaded: ImageBitmap? = withContext(Dispatchers.IO) {
             runCatching {
                 val bitmap = if (source.startsWith("http://", ignoreCase = true) || source.startsWith("https://", ignoreCase = true)) {
                     val result = SingletonImageLoader.get(context).execute(
                         ImageRequest.Builder(context).data(source).memoryCacheKey(DecodedImageCache.memoryKey(cacheKey)).build(),
                     )
+                    if (source.substringBefore('?').substringBefore('#').endsWith(".gif", ignoreCase = true)) {
+                        loadedAnimated = source
+                    }
                     (result as? SuccessResult)?.image?.toBitmap()
                 } else {
                     val bytes = client.cachedMarkdownImage(cacheKey)
@@ -148,11 +153,15 @@ fun MarkdownImage(
                             val fallback = fallbackFile?.target(directory)?.let { FileReadTarget(it.location, it.relativePath) }
                             client.markdownImage(server, directory, source, fallback)
                         }
+                    if (bytes != null && isGifBytes(bytes)) {
+                        loadedAnimated = bytes
+                    }
                     bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                 }
                 bitmap?.also { decodedImages.insert(it, cacheKey) }?.asImageBitmap()
             }.getOrNull()
         }
+        animatedSource = loadedAnimated
         if (loaded == null && outside != null) return@LaunchedEffect
         applyState(loaded, nextFailed = loaded == null, hadImage = hadImage)
     }
@@ -188,8 +197,22 @@ fun MarkdownImage(
                     .semantics { contentDescription = openDescription },
                 contentAlignment = Alignment.Center,
             ) {
-                MediaThumbnail(load.image.asAndroidBitmap(), listOf(cacheKey), Modifier.heightIn(max = 360.dp).graphicsLayer { alpha = pixels.value },
-                    fits = true, maxHeight = 360.dp, cornerRadius = TranscriptMetrics.cardCornerRadius)
+                val gif = animatedSource
+                if (gif != null) {
+                    coil3.compose.AsyncImage(
+                        model = gif,
+                        contentDescription = openDescription,
+                        contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .graphicsLayer { alpha = pixels.value }
+                            .clip(shape),
+                    )
+                } else {
+                    MediaThumbnail(load.image.asAndroidBitmap(), listOf(cacheKey), Modifier.heightIn(max = 360.dp).graphicsLayer { alpha = pixels.value },
+                        fits = true, maxHeight = 360.dp, cornerRadius = TranscriptMetrics.cardCornerRadius)
+                }
             }
         }
         ImageLoad.Failed -> FailedImageCard(
@@ -310,3 +333,12 @@ private fun FailedImageCard(name: String, fallbackFile: AgentFileReference?, onR
         }
     }
 }
+
+private fun isGifBytes(bytes: ByteArray): Boolean =
+    bytes.size >= 6 &&
+        bytes[0] == 'G'.code.toByte() &&
+        bytes[1] == 'I'.code.toByte() &&
+        bytes[2] == 'F'.code.toByte() &&
+        bytes[3] == '8'.code.toByte() &&
+        (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
+        bytes[5] == 'a'.code.toByte()
